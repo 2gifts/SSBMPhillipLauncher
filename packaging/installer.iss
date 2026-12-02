@@ -43,6 +43,7 @@ Name: "desktopicon"; Description: "Add a desktop shortcut"; GroupDescription: "S
 Source: "..\dist\SSBMPhillipLauncher\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\THIRD_PARTY.md"; DestDir: "{app}"; DestName: "THIRD_PARTY.txt"; Flags: ignoreversion
+Source: "..\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [InstallDelete]
 ; An older version's files, so that nothing stale stays beside the new ones.

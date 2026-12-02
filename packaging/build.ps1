@@ -32,6 +32,7 @@ if ($LASTEXITCODE) { throw 'Inno Setup failed' }
 # A portable zip too: extract anywhere and run SSBM Phillip Launcher.exe.
 Copy-Item LICENSE dist\SSBMPhillipLauncher\LICENSE.txt
 Copy-Item THIRD_PARTY.md dist\SSBMPhillipLauncher\THIRD_PARTY.txt
+Copy-Item -Recurse licenses dist\SSBMPhillipLauncher\licenses
 $zip = "dist\SSBMPhillipLauncher-Portable-$version.zip"
 Compress-Archive -Path dist\SSBMPhillipLauncher -DestinationPath $zip -Force
 Get-ChildItem dist\*.exe, dist\*.zip | ForEach-Object {

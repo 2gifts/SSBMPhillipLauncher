@@ -117,6 +117,9 @@ def main():
                else dolphin_lib.Human())
         players = {human_port: you, bot_port: bot}
 
+    if common.bot_pipes_taken():
+        raise RuntimeError('Slippi Dolphin is already open: close it, then press Start again '
+                           '(the bot can\'t control its Dolphin while another one is open).')
     emit('status', step='dolphin', text="Starting Dolphin")
     dolphin = dolphin_lib.Dolphin(players=players, **config.to_kwargs())
     threading.Thread(target=interrupt_on_stop, args=(dolphin,), daemon=True).start()

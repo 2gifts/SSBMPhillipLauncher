@@ -45,9 +45,13 @@ time of 18 to 24 frames, so it won't react inhumanly fast.
 
 1. Choose **On this PC**, and the port your controller is in.
 2. Press **Start**. Dolphin opens at the character screen.
-3. Pick your character and press Start in Dolphin. The bot picks its own character and the stage.
+3. In Dolphin, pick your character, press Start, and pick the stage. The bot picks its own
+   character.
 
 Your controller works as it does in your own Slippi Dolphin. No Slippi account or internet needed.
+
+Close your own Slippi Dolphin first: only one can be open while the bot plays. (The launcher
+offers to close it for you.)
 
 ## Play from your Wii (or another PC) over Slippi Direct
 
@@ -76,7 +80,8 @@ the Slippi community's rule.
 ## Settings (⚙)
 
 - **Melee ISO**: leave empty to use Slippi Launcher's.
-- **Bot's stage pick**: Battlefield by default. Bots play Pokémon Stadium poorly.
+- **Bot's stage pick** (over Slippi Direct): Battlefield by default. Bots play Pokémon Stadium
+  poorly.
 - **Over Slippi Direct**: save replays, minimize the bot's Dolphin, and the bot's input delay. The
   default of 15 frames gives the smoothest online games and doesn't change your own delay.
 
@@ -84,8 +89,8 @@ the Slippi community's rule.
 
 - **The yellow box says something is missing:** do what it says (install Slippi Launcher, or set
   your ISO), then come back.
-- **The bot is stuck before the character screen:** close other Dolphin windows that a bot or tool
-  controls, then press Stop and Start again.
+- **"Slippi Dolphin is open" / the bot is stuck before the character screen:** close every other
+  Slippi Dolphin window (yours, or one a bot or tool opened), then press Stop and Start again.
 - **"That is your account":** the bot needs a second Slippi account (see above).
 - Anything else: [open an issue](https://github.com/2gifts/SSBMPhillipLauncher/issues) with the log
   (**Show log** in the app, or the newest file in `%LOCALAPPDATA%\SSBMPhillipLauncher\logs`).
@@ -95,5 +100,5 @@ the Slippi community's rule.
 - **Phillip / slippi-ai** by [vladfi1](https://github.com/vladfi1): the bots and everything that
   runs them. Watch it play on [twitch.tv/x_pilot](https://twitch.tv/x_pilot).
 - **libmelee** by altf4 and vladfi1, and **Slippi** by Project Slippi.
-- Licence: MIT (see [LICENSE](LICENSE)); the bundled libraries are listed in
-  [THIRD_PARTY.md](THIRD_PARTY.md).
+- Licence: MIT (see [LICENSE](LICENSE)); the bundled libraries and their licences are in
+  [THIRD_PARTY.md](THIRD_PARTY.md) and [licenses](licenses).

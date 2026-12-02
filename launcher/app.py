@@ -203,6 +203,15 @@ def close_leftover_dolphins():
         pass
 
 
+def close_slippi_dolphins():
+    """Closes every Slippi Dolphin (the player said yes)."""
+    try:
+        subprocess.run(['taskkill', '/IM', 'Slippi Dolphin.exe', '/F'], capture_output=True, timeout=20,
+                       creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 # ---- widgets ------------------------------------------------------------------------
 
 def chip(text, kind='chip'):
@@ -894,6 +903,8 @@ class Main(QtWidgets.QMainWindow):
                     "click Change next to Bot's account.")
                 return
         close_leftover_dolphins()
+        if not self.free_dolphin():
+            return
         self.games = 0
         self.banner.setVisible(False)
         self.ready.setVisible(False)
@@ -1018,9 +1029,9 @@ class Main(QtWidgets.QMainWindow):
                     port = self.port_combo.currentData()
                     self.ready.setText(
                         f'<div style="font-size:12pt;color:#8ff0b0"><b>Ready!</b></div>'
-                        f'<div style="color:#c9cfdb;margin-top:4px">In Dolphin, pick your character with your '
-                        f'controller (port {port}). The bot picks its own and the stage; the game starts when you '
-                        f'press Start.</div>'
+                        f'<div style="color:#c9cfdb;margin-top:4px">In Dolphin, with your controller (port {port}): '
+                        f'pick your character, press Start, and pick the stage. The bot picks its own '
+                        f'character.</div>'
                         f'<div style="color:#9aa1b1;margin-top:6px">Your controller works as in your own Slippi '
                         f'Dolphin (its controller settings).</div>')
                 self.ready.setVisible(True)
@@ -1104,6 +1115,28 @@ class Main(QtWidgets.QMainWindow):
         if self.selected:
             self.char_combo.setEnabled(self.selected.multi)
             self.model_chosen(self.list.currentRow())
+
+    def free_dolphin(self) -> bool:
+        """Another Slippi Dolphin holds the bot's controller pipes: offer to close it."""
+        for _ in range(8):  # a leftover bot Dolphin that was just closed takes a moment to go
+            if not common.bot_pipes_taken():
+                return True
+            QtCore.QThread.msleep(250)
+        answer = QtWidgets.QMessageBox.question(
+            self, 'Slippi Dolphin is open',
+            'Slippi Dolphin is open on this PC. The bot can\'t control its own Dolphin while another one is '
+            'open.\n\nClose Slippi Dolphin now? (Anything unsaved in it, such as a game in progress, is lost.)',
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Yes)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return False
+        close_slippi_dolphins()
+        for _ in range(40):  # its pipes go with it
+            if not common.bot_pipes_taken():
+                return True
+            QtCore.QThread.msleep(250)
+        QtWidgets.QMessageBox.warning(self, 'Slippi Dolphin is open',
+                                      'Slippi Dolphin is still open: close it yourself, then press Start again.')
+        return False
 
     def set_running_controls(self, enabled: bool):
         for b in self.mode_buttons.values():

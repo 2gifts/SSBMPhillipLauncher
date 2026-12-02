@@ -144,6 +144,19 @@ def set_bot_account(source) -> tuple:
     return account
 
 
+def bot_pipes_taken() -> bool:
+    """Whether another Slippi Dolphin is open. On Windows every Slippi Dolphin
+    serves the controller pipes slippibot1-4 (one set for the whole
+    PC), so while one is open, a new Dolphin can't and the bot's inputs would
+    go to the other one."""
+    if os.name != 'nt':
+        return False
+    try:
+        return any(name.lower().startswith('slippibot') for name in os.listdir('\\\\.\\pipe\\'))
+    except OSError:
+        return False
+
+
 def normalize_code(code: str) -> str:
     return code.strip().upper().replace('＃', '#')
 
