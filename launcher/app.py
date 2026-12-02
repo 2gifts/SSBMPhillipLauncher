@@ -1,0 +1,1157 @@
+"""SSBM Phillip Launcher: pick one of slippi-ai's Melee bots ("Phillip", by
+vladfi1) and play it, on this PC or over Slippi Direct (from a Wii running
+SlippWii, or another PC).
+
+The window downloads the models and runs the bot in its own process
+(bot_runner.py, or phillip-bot.exe in the installed app), which reports what
+it is doing as JSON lines on stdout.
+"""
+import ctypes
+import ctypes.wintypes as wt
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
+
+from slippi_ai import models as model_index  # noqa: E402
+
+ACCENT = '#8b5cf6'
+STYLE = """
+* { font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; font-size: 10.5pt; color: #e7e9ee; }
+QMainWindow, QDialog { background: #0e1015; }
+QWidget#panel { background: #151821; border: 1px solid #232836; border-radius: 14px; }
+QLabel#title { font-size: 20pt; font-weight: 700; }
+QLabel#subtitle, QLabel.muted, QLabel#muted { color: #9aa1b1; }
+QLabel#h2 { font-size: 15pt; font-weight: 650; }
+QLabel#code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 26pt; font-weight: 700; color: #ffffff; }
+QLabel#warn { background: #33290f; border: 1px solid #7a5d16; border-radius: 10px; padding: 10px; color: #ffe7a8; }
+QLabel#info { background: #171c2a; border: 1px solid #262d40; border-radius: 10px; padding: 10px; color: #c9cfdb; }
+QPushButton#seg { background: #1b1f2a; border: 1px solid #2a3040; border-radius: 10px; padding: 10px 8px; color: #b9bfcc; }
+QPushButton#seg:checked { background: #221d3a; border: 1px solid %(accent)s; color: white; font-weight: 650; }
+QPushButton#link { background: transparent; border: none; color: #b9a5ff; padding: 0px; text-align: left; }
+QPushButton#link:hover { color: white; }
+QLabel#banner { background: #3b1d24; border: 1px solid #7f2a3a; border-radius: 10px; padding: 10px; color: #ffd7dc; }
+QLabel#ready { background: #13281f; border: 1px solid #1f6b47; border-radius: 12px; padding: 14px; }
+QLineEdit, QComboBox, QSpinBox { background: #1b1f2a; border: 1px solid #2a3040; border-radius: 9px; padding: 7px 10px; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid %(accent)s; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox QAbstractItemView { background: #1b1f2a; border: 1px solid #2a3040; selection-background-color: #2c2450; }
+QListWidget { background: transparent; border: none; outline: none; }
+QListWidget::item { border: none; padding: 0px; margin: 3px 0px; }
+QFrame#card { background: #1a1e28; border: 1px solid #252b3a; border-radius: 12px; }
+QFrame#card[selected="true"] { background: #221d3a; border: 1px solid %(accent)s; }
+QLabel#cardTitle { font-size: 11.5pt; font-weight: 650; }
+QLabel#chip { background: #252b3a; border-radius: 8px; padding: 2px 8px; color: #c7cbd6; font-size: 9pt; }
+QLabel#chipStar { background: #3a2f12; border-radius: 8px; padding: 2px 8px; color: #ffd76a; font-size: 9pt; }
+QLabel#chipOk { background: #14321f; border-radius: 8px; padding: 2px 8px; color: #8ff0b0; font-size: 9pt; }
+QPushButton { background: #232836; border: 1px solid #2f3647; border-radius: 10px; padding: 8px 16px; }
+QPushButton:hover { background: #2a3142; }
+QPushButton:disabled { color: #6b7080; }
+QPushButton#primary { background: %(accent)s; border: none; font-size: 13pt; font-weight: 700; padding: 13px; color: white; }
+QPushButton#primary:hover { background: #9d74ff; }
+QPushButton#primary:disabled { background: #3a3352; color: #a49cc0; }
+QPushButton#danger { background: #3a1d25; border: 1px solid #6d2a39; color: #ffc9d2; }
+QPushButton#icon { background: transparent; border: none; font-size: 15pt; padding: 4px 8px; }
+QPushButton#icon:hover { background: #1e2230; }
+QProgressBar { background: #1b1f2a; border: none; border-radius: 6px; height: 10px; text-align: center; font-size: 8pt; }
+QProgressBar::chunk { background: %(accent)s; border-radius: 6px; }
+QPlainTextEdit { background: #0b0d12; border: 1px solid #232836; border-radius: 10px; font-family: Consolas, monospace; font-size: 9pt; color: #aeb4c2; }
+QCheckBox { spacing: 8px; }
+QScrollBar:vertical { background: transparent; width: 10px; }
+QScrollBar::handle:vertical { background: #2a3040; border-radius: 5px; min-height: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0px; }
+""" % {'accent': ACCENT}
+
+VERSION_RE = re.compile(r'[_-]v(\d+)(?:\.(\d+))?$')
+
+# The all-character models are a difficulty ladder, named like Slippi's ranks.
+TIERS = {'bronze': 'Bronze', 'silver': 'Silver', 'gold': 'Gold', 'plat': 'Platinum', 'diamond': 'Diamond',
+         'master': 'Master', 'gm': 'Grandmaster', 'super-gm': 'Super Grandmaster', 'medium': 'Medium'}
+LADDER = ['bronze', 'silver', 'gold', 'plat', 'diamond', 'master', 'gm', 'super-gm']
+
+
+# ---- models -------------------------------------------------------------------
+
+class Model:
+    """A published model, with what the launcher shows about it."""
+
+    def __init__(self, info: model_index.ModelInfo):
+        self.info = info
+        self.name = info.name
+        m = VERSION_RE.search(info.name)
+        self.version = (int(m.group(1)), int(m.group(2) or 0)) if m else (0, 0)
+        self.base = VERSION_RE.sub('', info.name).replace('_delay_', '_d')
+        self.multi = len(info.characters) > 1
+        self.all_opponents = len(info.opponents) > 4
+        self.level = LADDER.index(self.base) + 1 if self.base in LADDER and self.multi else 0
+
+    @property
+    def downloaded(self) -> bool:
+        return model_index.downloaded_path(self.info) is not None
+
+    def title(self) -> str:
+        i = self.info
+        if self.base in TIERS:
+            return TIERS[self.base] + (f' (v{self.version[0]})' if self.version != (0, 0) else '')
+        if self.multi or not re.match(r'^[a-z]+_d\d+', self.base):
+            return i.name[:1].upper() + i.name[1:]
+        me = common.character_name(i.characters[0])
+        # <char>_d<delay>[_<kind>][_<style>]; a style is the player it learned from
+        m = re.match(r'^[a-z]+_d\d+(?:_(.*))?$', self.base)
+        rest = (m.group(1) or '') if m else ''
+        kind = re.match(r'^(ditto|imitation|vs_[a-z]+)?_?(.*)$', rest)
+        style = kind.group(2)
+        style = f', {style.replace("_", " ").title()} style' if style else ''
+        if i.agent_type == 'IMITATION':
+            return f'{me}: human-like{style}'
+        if i.opponents == i.characters:
+            return f'{me} ditto{style}'
+        if len(i.opponents) == 1:
+            return f'{me} vs {common.character_name(i.opponents[0])}{style}'
+        return f'{me} vs everyone{style}'
+
+    def plays(self) -> str:
+        if self.multi:
+            return f'{len(self.info.characters)} characters'
+        return common.character_name(self.info.characters[0])
+
+    def against(self) -> str:
+        if self.all_opponents:
+            return 'everyone'
+        return ', '.join(common.character_name(c) for c in self.info.opponents)
+
+    def kind(self) -> str:
+        return 'Reinforcement learning' if self.info.agent_type == 'RL' else 'Imitation (plays like humans)'
+
+    def section(self) -> str:
+        if self.multi:
+            return 'All characters: difficulty levels'
+        return common.character_name(self.info.characters[0])
+
+    def sort_key(self):
+        return (0 if self.multi else 1, self.plays() if not self.multi else '', self.level or 99,
+                '' if self.all_opponents else self.against(), -self.info.delay, self.name)
+
+
+def build_models(infos, show_old: bool) -> list:
+    models = [Model(i) for i in infos if i.compatible()]
+    if not show_old:
+        newest = {}
+        for m in models:
+            key = (m.base, m.info.delay)
+            if key not in newest or (m.info.published, m.version) > (newest[key].info.published, newest[key].version):
+                newest[key] = m
+        models = list(newest.values())
+    models.sort(key=Model.sort_key)
+    return models
+
+
+# ---- background work -------------------------------------------------------------
+
+class Worker(QtCore.QThread):
+    done = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+    progress = QtCore.Signal(int, int)
+
+    def __init__(self, fn, *args):
+        super().__init__()
+        self.fn, self.args = fn, args
+        self.cancel = threading.Event()
+
+    def run(self):
+        try:
+            self.done.emit(self.fn(self, *self.args))
+        except Exception as e:  # shown to the user
+            self.failed.emit(str(e) or type(e).__name__)
+
+
+def load_index(worker):
+    try:
+        index = model_index.get_index(refresh=True)
+        infos = list(index.models)
+    except Exception:
+        infos = []
+    seen = {i.sha256 for i in infos}
+    infos += [i for i, _ in model_index.downloaded_models() if i.sha256 not in seen]
+    return infos
+
+
+def download_model(worker, info):
+    return model_index.download(info, progress=lambda d, t: worker.progress.emit(d, t), cancel=worker.cancel)
+
+
+def close_leftover_dolphins():
+    """Closes bot Dolphins left running (by a crash or a killed launcher):
+    the bot's controller pipe names are shared, so a leftover one would take
+    the new bot's inputs. Only Dolphins libmelee started (with a temporary
+    libmelee_ profile) are touched, never the player's own."""
+    ps = ("Get-CimInstance Win32_Process -Filter \"name='Slippi Dolphin.exe'\" | "
+          "Where-Object { $_.CommandLine -match 'libmelee_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    try:
+        subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, timeout=20,
+                       creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# ---- widgets ------------------------------------------------------------------------
+
+def chip(text, kind='chip'):
+    label = QtWidgets.QLabel(text)
+    label.setObjectName(kind)
+    return label
+
+
+class ModelCard(QtWidgets.QFrame):
+    def __init__(self, model: Model, star: bool):
+        super().__init__()
+        self.setObjectName('card')
+        self.setProperty('selected', False)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(5)
+        top = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel(model.title())
+        title.setObjectName('cardTitle')
+        top.addWidget(title)
+        if star:
+            top.addWidget(chip('★ Strongest', 'chipStar'))
+        top.addStretch(1)
+        if model.downloaded:
+            top.addWidget(chip('✓ Ready', 'chipOk'))
+        layout.addLayout(top)
+        chips = QtWidgets.QHBoxLayout()
+        chips.setSpacing(6)
+        if model.level:
+            chips.addWidget(chip(f'Level {model.level} of {len(LADDER)}'))
+        chips.addWidget(chip(f'Plays {model.plays()}'))
+        chips.addWidget(chip(f'vs {model.against()}' if not model.all_opponents else 'vs everyone'))
+        chips.addWidget(chip(f'{model.info.delay}f reaction'))
+        chips.addWidget(chip('RL' if model.info.agent_type == 'RL' else 'Imitation'))
+        if model.version != (0, 0):
+            chips.addWidget(chip(f'v{model.version[0]}.{model.version[1]}' if model.version[1] else f'v{model.version[0]}'))
+        chips.addStretch(1)
+        layout.addLayout(chips)
+
+    def set_selected(self, on: bool):
+        self.setProperty('selected', on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class SettingsDialog(QtWidgets.QDialog):
+    def __init__(self, parent, settings: dict):
+        super().__init__(parent)
+        self.setWindowTitle('Settings')
+        self.setMinimumWidth(520)
+        self.settings = dict(settings)
+        form = QtWidgets.QFormLayout(self)
+        form.setSpacing(12)
+        form.setContentsMargins(22, 22, 22, 22)
+
+        iso_row = QtWidgets.QHBoxLayout()
+        self.iso = QtWidgets.QLineEdit(settings['iso'])
+        self.iso.setPlaceholderText(common.launcher_iso() or 'Melee NTSC 1.02 .iso')
+        browse = QtWidgets.QPushButton('Browse…')
+        browse.clicked.connect(self._browse)
+        iso_row.addWidget(self.iso, 1)
+        iso_row.addWidget(browse)
+        form.addRow('Melee ISO', iso_row)
+        hint = QtWidgets.QLabel('Leave empty to use the one Slippi Launcher uses.')
+        hint.setObjectName('muted')
+        form.addRow('', hint)
+
+        self.stage = QtWidgets.QComboBox()
+        for key, name in common.STAGES.items():
+            self.stage.addItem(name, key)
+        self.stage.setCurrentIndex(max(0, self.stage.findData(settings['stage'])))
+        form.addRow('Bot\'s stage pick', self.stage)
+
+        direct = QtWidgets.QLabel('Over Slippi Direct')
+        direct.setStyleSheet('font-weight:650; margin-top:6px')
+        form.addRow(direct)
+        self.replays = QtWidgets.QCheckBox('Save replays of your games (Slippi\'s replay folder)')
+        self.replays.setChecked(bool(settings['save_replays']))
+        form.addRow('', self.replays)
+        self.minimize = QtWidgets.QCheckBox('Minimize the bot\'s Dolphin window once it starts')
+        self.minimize.setChecked(bool(settings['minimize_dolphin']))
+        form.addRow('', self.minimize)
+
+        self.delay = QtWidgets.QSpinBox()
+        self.delay.setRange(2, 18)
+        self.delay.setValue(int(settings['online_delay']))
+        form.addRow('Bot\'s input delay (frames)', self.delay)
+        dhint = QtWidgets.QLabel('Part of the bot\'s reaction time. 15 (the default) gives the\n'
+                                 'smoothest games over the internet; it doesn\'t change yours.')
+        dhint.setObjectName('muted')
+        form.addRow('', dhint)
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _browse(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Melee ISO', '', 'Disc images (*.iso *.gcm *.ciso)')
+        if path:
+            self.iso.setText(path)
+
+    def _save(self):
+        self.settings.update(iso=self.iso.text().strip(), stage=self.stage.currentData(),
+                             save_replays=self.replays.isChecked(), minimize_dolphin=self.minimize.isChecked(),
+                             online_delay=self.delay.value())
+        self.accept()
+
+
+class BotAccountDialog(QtWidgets.QDialog):
+    """Saves the Slippi account the bot plays as over Direct."""
+
+    def __init__(self, parent, your_code: str):
+        super().__init__(parent)
+        self.setWindowTitle("The bot's Slippi account")
+        self.setMinimumWidth(600)
+        self.your_code = your_code
+        v = QtWidgets.QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 20)
+        v.setSpacing(12)
+        title = QtWidgets.QLabel("The bot's Slippi account")
+        title.setObjectName('h2')
+        v.addWidget(title)
+        text = QtWidgets.QLabel(
+            'Over Slippi Direct, the bot logs in to Slippi like any player, so it needs <b>its own free '
+            'Slippi account</b>, not the one you play with (you can\'t search for yourself).'
+            '<br><br><b>Making one (2 minutes):</b>'
+            '<ol style="margin-left:-20px">'
+            '<li>In Slippi Launcher, log out (your profile, top right).</li>'
+            '<li>Create a new account (any email and name, e.g. "MyPhillip") and log in with it.</li>'
+            '<li>Click <b>Use Slippi Launcher\'s account</b> below.</li>'
+            '<li>Log out of Slippi Launcher and back in with your own account.</li>'
+            '</ol>'
+            'The launcher keeps its own copy of the bot\'s login, on this PC only.')
+        text.setWordWrap(True)
+        text.setTextFormat(QtCore.Qt.RichText)
+        v.addWidget(text)
+        acct = common.launcher_account()
+        self.now = QtWidgets.QLabel(
+            f'Slippi Launcher is logged in to: <b>{acct[0]} ({acct[1]})</b>' if acct
+            else 'Slippi Launcher is not logged in on this PC right now.')
+        self.now.setObjectName('info')
+        self.now.setTextFormat(QtCore.Qt.RichText)
+        v.addWidget(self.now)
+        row = QtWidgets.QHBoxLayout()
+        use = QtWidgets.QPushButton("Use Slippi Launcher's account")
+        use.setObjectName('primary')
+        use.setEnabled(acct is not None)
+        use.clicked.connect(lambda: self._take(common.LAUNCHER_ACCOUNT))
+        pick = QtWidgets.QPushButton('Choose a user.json file…')
+        pick.clicked.connect(self._choose)
+        row.addWidget(use, 2)
+        row.addWidget(pick, 1)
+        v.addLayout(row)
+        cancel = QtWidgets.QPushButton('Cancel')
+        cancel.clicked.connect(self.reject)
+        v.addWidget(cancel, 0, QtCore.Qt.AlignRight)
+
+    def _choose(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'A Slippi user.json', '', 'user.json (*.json)')
+        if path:
+            self._take(path)
+
+    def _take(self, path):
+        account = common.read_account(path)
+        if not account:
+            QtWidgets.QMessageBox.warning(self, 'Not a Slippi account', 'That file is not a Slippi account (user.json).')
+            return
+        if self.your_code and common.normalize_code(account[1]) == common.normalize_code(self.your_code):
+            QtWidgets.QMessageBox.warning(
+                self, 'That is your account',
+                f'{account[1]} is the code you play with. The bot needs a different account: follow the steps '
+                'to make a second one.')
+            return
+        common.set_bot_account(path)
+        self.accept()
+
+
+# ---- the window ----------------------------------------------------------------------
+
+STEPS = {
+    'direct': [('model', 'Get the model'), ('dolphin', 'Start the bot\'s Dolphin'), ('menus', 'Open Direct mode'),
+               ('searching', 'Search for you')],
+    'pc': [('model', 'Get the model'), ('dolphin', 'Start Dolphin'), ('menus', 'Open the character screen'),
+           ('pick', 'Your turn: pick a character')],
+}
+
+
+class Main(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.settings = common.load_settings()
+        self.models: list = []
+        self.infos = []
+        self.selected = None
+        self.process = None
+        self.dolphin_pid = None
+        self.workers = []
+        self.star = None
+        self.cards = []
+        self.games = 0
+        self.stop_file = common.DATA / 'stop.flag'
+        common.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.log_file = None
+
+        self.setWindowTitle(common.APP_NAME)
+        self.setWindowIcon(QtGui.QIcon(str(common.ASSETS / 'icon.png')))
+        screen = QtGui.QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1180, screen.width() - 40), min(800, screen.height() - 60))
+        root = QtWidgets.QWidget()
+        self.setCentralWidget(root)
+        outer = QtWidgets.QVBoxLayout(root)
+        outer.setContentsMargins(22, 18, 22, 16)
+        outer.setSpacing(14)
+
+        # header
+        header = QtWidgets.QHBoxLayout()
+        titles = QtWidgets.QVBoxLayout()
+        titles.setSpacing(0)
+        t = QtWidgets.QLabel('Phillip')
+        t.setObjectName('title')
+        s = QtWidgets.QLabel("Practice Melee against slippi-ai's bots: on this PC, or from your Wii over Slippi Direct")
+        s.setObjectName('subtitle')
+        titles.addWidget(t)
+        titles.addWidget(s)
+        header.addLayout(titles)
+        header.addStretch(1)
+        gear = QtWidgets.QPushButton('⚙')
+        gear.setObjectName('icon')
+        gear.setToolTip('Settings')
+        gear.clicked.connect(self.open_settings)
+        header.addWidget(gear)
+        outer.addLayout(header)
+
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(16)
+        outer.addLayout(body, 1)
+
+        # left: the models
+        left = QtWidgets.QWidget()
+        left.setObjectName('panel')
+        lv = QtWidgets.QVBoxLayout(left)
+        lv.setContentsMargins(16, 16, 16, 12)
+        lv.setSpacing(10)
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText('Search models…')
+        self.search.textChanged.connect(self.refresh_list)
+        lv.addWidget(self.search)
+        filters = QtWidgets.QHBoxLayout()
+        self.bot_filter = QtWidgets.QComboBox()
+        self.you_filter = QtWidgets.QComboBox()
+        for combo, label in ((self.bot_filter, 'Bot plays: any'), (self.you_filter, 'You play: any')):
+            combo.addItem(label, '')
+            combo.currentIndexChanged.connect(self.refresh_list)
+        filters.addWidget(self.bot_filter, 1)
+        filters.addWidget(self.you_filter, 1)
+        lv.addLayout(filters)
+        self.show_old = QtWidgets.QCheckBox('Show older versions')
+        self.show_old.toggled.connect(self.rebuild_models)
+        lv.addWidget(self.show_old)
+        self.list = QtWidgets.QListWidget()
+        self.list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
+        self.list.currentRowChanged.connect(self.model_chosen)
+        lv.addWidget(self.list, 1)
+        self.list_status = QtWidgets.QLabel('Loading models…')
+        self.list_status.setObjectName('muted')
+        lv.addWidget(self.list_status)
+        body.addWidget(left, 11)
+
+        # right: the chosen model, and playing
+        right_panel = QtWidgets.QWidget()
+        right_panel.setObjectName('panel')
+        rp = QtWidgets.QVBoxLayout(right_panel)
+        rp.setContentsMargins(1, 1, 1, 1)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+        rp.addWidget(scroll)
+        self.scroll = scroll
+        right = QtWidgets.QWidget()
+        scroll.setWidget(right)
+        rv = QtWidgets.QVBoxLayout(right)
+        rv.setContentsMargins(22, 20, 22, 18)
+        rv.setSpacing(12)
+        self.d_title = QtWidgets.QLabel('Pick a model')
+        self.d_title.setObjectName('h2')
+        self.d_desc = QtWidgets.QLabel('Choose who to practice against on the left.')
+        self.d_desc.setObjectName('muted')
+        self.d_desc.setWordWrap(True)
+        self.setup_banner = QtWidgets.QLabel()
+        self.setup_banner.setObjectName('warn')
+        self.setup_banner.setWordWrap(True)
+        self.setup_banner.setTextFormat(QtCore.Qt.RichText)
+        self.setup_banner.setOpenExternalLinks(True)
+        self.setup_banner.setVisible(False)
+        rv.addWidget(self.setup_banner)
+        rv.addWidget(self.d_title)
+        rv.addWidget(self.d_desc)
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
+        self.d_fields = {}
+        for row, (key, label) in enumerate((('plays', 'Plays'), ('against', 'Trained against'),
+                                            ('reaction', 'Reaction time'), ('kind', 'Type'), ('size', 'Download'))):
+            l = QtWidgets.QLabel(label)
+            l.setObjectName('muted')
+            v = QtWidgets.QLabel('–')
+            v.setWordWrap(True)
+            grid.addWidget(l, row, 0, QtCore.Qt.AlignTop)
+            grid.addWidget(v, row, 1)
+            self.d_fields[key] = v
+        grid.setColumnStretch(1, 1)
+        self.details_box = QtWidgets.QWidget()
+        self.details_box.setLayout(grid)
+        grid.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(self.details_box)
+        char_row = QtWidgets.QHBoxLayout()
+        cl = QtWidgets.QLabel('Bot plays as')
+        cl.setObjectName('muted')
+        self.char_combo = QtWidgets.QComboBox()
+        self.char_combo.currentIndexChanged.connect(self._character_chosen)
+        char_row.addWidget(cl)
+        char_row.addWidget(self.char_combo, 1)
+        rv.addLayout(char_row)
+
+        seg = QtWidgets.QHBoxLayout()
+        seg.setSpacing(8)
+        self.mode_buttons = {}
+        group = QtWidgets.QButtonGroup(self)
+        for key, text in (('pc', '🖥  On this PC'), ('direct', '🎮  Over Slippi Direct (Wii, other PC)')):
+            b = QtWidgets.QPushButton(text)
+            b.setObjectName('seg')
+            b.setCheckable(True)
+            group.addButton(b)
+            b.clicked.connect(lambda _=False, k=key: self.set_mode(k))
+            seg.addWidget(b, 1 if key == 'pc' else 2)
+            self.mode_buttons[key] = b
+        rv.addLayout(seg)
+
+        # On this PC: your port
+        self.pc_box = QtWidgets.QWidget()
+        pcv = QtWidgets.QHBoxLayout(self.pc_box)
+        pcv.setContentsMargins(0, 0, 0, 0)
+        pl = QtWidgets.QLabel('Your controller port')
+        pl.setObjectName('muted')
+        self.port_combo = QtWidgets.QComboBox()
+        for n in (1, 2, 3, 4):
+            self.port_combo.addItem(f'Port {n}', n)
+        self.port_combo.setCurrentIndex(max(0, self.port_combo.findData(int(self.settings.get('human_port', 1)))))
+        self.port_combo.currentIndexChanged.connect(self._port_chosen)
+        pcv.addWidget(pl)
+        pcv.addWidget(self.port_combo, 1)
+        rv.addWidget(self.pc_box)
+
+        # Over Slippi Direct: your code, the bot's account
+        self.direct_box = QtWidgets.QWidget()
+        dg = QtWidgets.QGridLayout(self.direct_box)
+        dg.setContentsMargins(0, 0, 0, 0)
+        dg.setHorizontalSpacing(12)
+        dg.setVerticalSpacing(6)
+        yl = QtWidgets.QLabel('Your connect code')
+        yl.setObjectName('muted')
+        self.code_edit = QtWidgets.QLineEdit(self.settings.get('opponent_code', ''))
+        self.code_edit.setPlaceholderText('the code you play with, e.g. ABCD#123')
+        self.code_edit.textChanged.connect(self._code_changed)
+        bl = QtWidgets.QLabel("Bot's account")
+        bl.setObjectName('muted')
+        self.bot_label = QtWidgets.QLabel()
+        self.bot_button = QtWidgets.QPushButton()
+        self.bot_button.setObjectName('link')
+        self.bot_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.bot_button.clicked.connect(self.edit_bot_account)
+        brow = QtWidgets.QHBoxLayout()
+        brow.setSpacing(12)
+        brow.addWidget(self.bot_label)
+        brow.addWidget(self.bot_button)
+        brow.addStretch(1)
+        dg.addWidget(yl, 0, 0)
+        dg.addWidget(self.code_edit, 0, 1)
+        dg.addWidget(bl, 1, 0)
+        dg.addLayout(brow, 1, 1)
+        dg.setColumnStretch(1, 1)
+        rv.addWidget(self.direct_box)
+
+        self.start_button = QtWidgets.QPushButton('Start')
+        self.start_button.setObjectName('primary')
+        self.start_button.setEnabled(False)
+        self.start_button.clicked.connect(self.start_or_stop)
+        rv.addWidget(self.start_button)
+
+        # playing
+        self.play_box = QtWidgets.QWidget()
+        pv = QtWidgets.QVBoxLayout(self.play_box)
+        pv.setContentsMargins(0, 4, 0, 0)
+        pv.setSpacing(8)
+        self.step_labels = {}
+        for i in range(4):
+            lab = QtWidgets.QLabel()
+            self.step_labels[i] = lab
+            pv.addWidget(lab)
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setVisible(False)
+        pv.addWidget(self.progress)
+        self.ready = QtWidgets.QLabel()
+        self.ready.setObjectName('ready')
+        self.ready.setWordWrap(True)
+        self.ready.setTextFormat(QtCore.Qt.RichText)
+        self.ready.setVisible(False)
+        pv.addWidget(self.ready)
+        self.now = QtWidgets.QLabel('')
+        self.now.setWordWrap(True)
+        pv.addWidget(self.now)
+        self.banner = QtWidgets.QLabel()
+        self.banner.setObjectName('banner')
+        self.banner.setWordWrap(True)
+        self.banner.setVisible(False)
+        pv.addWidget(self.banner)
+        tools = QtWidgets.QHBoxLayout()
+        self.show_dolphin = QtWidgets.QPushButton('Show Dolphin')
+        self.show_dolphin.clicked.connect(self.restore_dolphin)
+        self.show_dolphin.setEnabled(False)
+        self.log_toggle = QtWidgets.QPushButton('Show log')
+        self.log_toggle.setCheckable(True)
+        self.log_toggle.toggled.connect(lambda on: (self.log.setVisible(on),
+                                                    self.log_toggle.setText('Hide log' if on else 'Show log')))
+        tools.addWidget(self.show_dolphin)
+        tools.addWidget(self.log_toggle)
+        tools.addStretch(1)
+        pv.addLayout(tools)
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(4000)
+        self.log.setVisible(False)
+        pv.addWidget(self.log, 1)
+        rv.addWidget(self.play_box, 1)
+        self.play_box.setVisible(False)
+        rv.addStretch(0)
+        body.addWidget(right_panel, 10)
+
+        # footer
+        self.footer = QtWidgets.QLabel()
+        self.footer.setObjectName('muted')
+        self.footer.setTextFormat(QtCore.Qt.RichText)
+        self.footer.setOpenExternalLinks(True)
+        outer.addWidget(self.footer)
+        self.set_mode(self.settings.get('mode', 'pc'))
+        self.update_footer()
+
+        w = Worker(load_index)
+        w.done.connect(self.models_loaded)
+        w.failed.connect(lambda e: self.list_status.setText(f'Could not load the model list: {e}'))
+        self._run(w)
+
+    # ---- helpers
+    def _run(self, worker):
+        self.workers.append(worker)
+        worker.finished.connect(lambda: self.workers.remove(worker) if worker in self.workers else None)
+        worker.start()
+
+    def iso(self) -> str:
+        return self.settings['iso'] or common.launcher_iso()
+
+    def update_footer(self):
+        parts = []
+        parts.append("Slippi Dolphin ✓" if common.dolphin_folder() else "⚠ Slippi Launcher not found")
+        iso = self.iso()
+        parts.append(f'Melee: {Path(iso).name}' if iso and Path(iso).is_file() else '⚠ No Melee ISO')
+        parts.append(f'v{common.VERSION}')
+        parts.append(f'<a style="color:#b9a5ff" href="{common.REPO}#readme">Help</a>')
+        self.footer.setText('   ·   '.join(parts))
+        self.update_setup()
+
+    def update_setup(self):
+        """What's missing before anyone can play, at the top of the panel."""
+        problems = []
+        if not common.dolphin_folder():
+            problems.append('<b>Install Slippi Launcher</b> (<a style="color:#ffd76a" href="https://slippi.gg">'
+                            'slippi.gg</a>), open it and click Play once: the bot plays in its Dolphin.')
+        iso = self.iso()
+        if not (iso and Path(iso).is_file()):
+            problems.append('<b>Set your Melee ISO</b> (NTSC 1.02) in Settings (⚙), or in Slippi Launcher.')
+        self.setup_banner.setText('<br>'.join(problems))
+        self.setup_banner.setVisible(bool(problems))
+
+    # ---- mode
+    def set_mode(self, mode):
+        mode = mode if mode in STEPS else 'pc'
+        self.mode = mode
+        self.settings['mode'] = mode
+        self.mode_buttons[mode].setChecked(True)
+        self.pc_box.setVisible(mode == 'pc')
+        self.direct_box.setVisible(mode == 'direct')
+        self.update_bot_account()
+        self.reset_steps()
+        common.save_settings(self.settings)
+
+    def _port_chosen(self, _):
+        self.settings['human_port'] = self.port_combo.currentData()
+        common.save_settings(self.settings)
+
+    def _code_changed(self, text):
+        self.settings['opponent_code'] = common.normalize_code(text)
+        common.save_settings(self.settings)
+
+    def update_bot_account(self):
+        acct = common.bot_account()
+        if acct:
+            self.bot_label.setText(f'{acct[0]} ({acct[1]})' if acct[0] else acct[1])
+            self.bot_label.setStyleSheet('')
+            self.bot_button.setText('Change')
+        else:
+            self.bot_label.setText('none yet')
+            self.bot_label.setStyleSheet('color:#ffd76a')
+            self.bot_button.setText('Set up →')
+
+    def edit_bot_account(self):
+        if BotAccountDialog(self, self.settings.get('opponent_code', '')).exec():
+            self.update_bot_account()
+
+    # ---- models
+    def models_loaded(self, infos):
+        self.infos = infos
+        chars = sorted({c for i in infos for c in i.characters}, key=common.character_name)
+        opps = sorted({c for i in infos for c in i.opponents}, key=common.character_name)
+        for combo, items, prefix in ((self.bot_filter, chars, 'Bot plays'), (self.you_filter, opps, 'You play')):
+            combo.blockSignals(True)
+            for c in items:
+                combo.addItem(f'{prefix}: {common.character_name(c)}', c)
+            combo.blockSignals(False)
+        idx = self.you_filter.findData(self.settings.get('you_play', ''))
+        if idx > 0:
+            self.you_filter.setCurrentIndex(idx)
+        self.rebuild_models()
+
+    def rebuild_models(self):
+        self.models = build_models(self.infos, self.show_old.isChecked())
+        ladder = [m for m in self.models if m.level]
+        self.star = max(ladder, key=lambda m: (m.level, m.version)).name if ladder else None
+        self.refresh_list()
+
+    def refresh_list(self):
+        text = self.search.text().strip().lower()
+        bot, you = self.bot_filter.currentData(), self.you_filter.currentData()
+        self.settings['you_play'] = you or ''
+        shown = []
+        for m in self.models:
+            if bot and bot not in m.info.characters:
+                continue
+            if you and you not in m.info.opponents:
+                continue
+            hay = ' '.join([m.name, m.title(), m.plays(), m.against(), m.info.description]).lower()
+            if text and text not in hay:
+                continue
+            shown.append(m)
+        self.list.blockSignals(True)
+        self.list.clear()
+        self.cards = []
+        keep = -1
+        rows = {}
+        section = None
+        for m in shown:
+            if m.section() != section:
+                section = m.section()
+                head = QtWidgets.QListWidgetItem()
+                head.setFlags(QtCore.Qt.NoItemFlags)
+                label = QtWidgets.QLabel(section.upper())
+                label.setStyleSheet('color:#7c8293; font-size:8.5pt; font-weight:700; letter-spacing:1px;'
+                                    'padding: 10px 4px 2px 4px;')
+                head.setSizeHint(label.sizeHint())
+                self.list.addItem(head)
+                self.list.setItemWidget(head, label)
+                self.cards.append(None)
+            item = QtWidgets.QListWidgetItem()
+            card = ModelCard(m, m.name == self.star)
+            item.setSizeHint(card.sizeHint())
+            item.setData(QtCore.Qt.UserRole, m)
+            self.list.addItem(item)
+            self.list.setItemWidget(item, card)
+            self.cards.append(card)
+            rows[m.name] = self.list.count() - 1
+            if m.name == (self.selected.name if self.selected else self.settings.get('model')):
+                keep = self.list.count() - 1
+        self.list.blockSignals(False)
+        self.list_status.setText(f'{len(shown)} models' if shown else 'No models match.')
+        if keep < 0 and shown:
+            keep = rows.get(self.star, rows[shown[0].name])
+        if keep >= 0:
+            self.list.setCurrentRow(keep)
+            self.model_chosen(keep)
+
+    def model_chosen(self, row):
+        for i, card in enumerate(getattr(self, 'cards', [])):
+            if card is not None:
+                card.set_selected(i == row)
+        item = self.list.item(row) if row >= 0 else None
+        m = item.data(QtCore.Qt.UserRole) if item else None
+        if m is None:
+            return
+        self.selected = m
+        self.settings['model'] = m.name
+        self.d_title.setText(m.title())
+        if m.level:
+            desc = (f'Level {m.level} of {len(LADDER)} on the difficulty ladder: one model that plays and '
+                    f'faces {len(m.info.characters)} characters.')
+        else:
+            desc = m.info.description or f'A {common.character_name(m.info.characters[0])} specialist.'
+        self.d_desc.setText(f'{desc} Published {m.info.published or "?"}.')
+        self.d_fields['plays'].setText(', '.join(common.character_name(c) for c in m.info.characters))
+        self.d_fields['against'].setText(m.against())
+        self.d_fields['reaction'].setText(f'{m.info.delay} frames ({m.info.delay * 1000 // 60} ms)')
+        self.d_fields['kind'].setText(m.kind())
+        self.d_fields['size'].setText('Downloaded' if m.downloaded else f'{m.info.size / 1e6:.0f} MB, once')
+        self.char_combo.blockSignals(True)
+        self.char_combo.clear()
+        for c in sorted(m.info.characters, key=common.character_name):
+            self.char_combo.addItem(common.character_name(c), c)
+        want = self.settings.get('character') if self.settings.get('character') in m.info.characters else (
+            'FOX' if 'FOX' in m.info.characters else m.info.characters[0])
+        self.char_combo.setCurrentIndex(max(0, self.char_combo.findData(want)))
+        self.char_combo.setEnabled(m.multi and self.process is None)
+        self.char_combo.blockSignals(False)
+        if self.process is None:
+            self.start_button.setEnabled(True)
+        common.save_settings(self.settings)
+
+    def _character_chosen(self, _):
+        if self.char_combo.currentData():
+            self.settings['character'] = self.char_combo.currentData()
+            common.save_settings(self.settings)
+
+    # ---- settings
+    def open_settings(self):
+        dialog = SettingsDialog(self, self.settings)
+        if dialog.exec():
+            self.settings = dialog.settings
+            common.save_settings(self.settings)
+            self.update_footer()
+
+    # ---- playing
+    def set_step(self, current, done=()):
+        steps = STEPS[self.mode]
+        order = [k for k, _ in steps]
+        for i, (key, text) in enumerate(steps):
+            lab = self.step_labels[i]
+            if key in done or (current in order and order.index(key) < order.index(current)):
+                lab.setText(f'<span style="color:#8ff0b0">✓</span>&nbsp;&nbsp;{text}')
+            elif key == current:
+                lab.setText(f'<span style="color:{ACCENT}">●</span>&nbsp;&nbsp;<b>{text}</b>')
+            else:
+                lab.setText(f'<span style="color:#4a5060">○</span>&nbsp;&nbsp;<span style="color:#7c8293">{text}</span>')
+
+    def reset_steps(self):
+        self.set_step(None)
+
+    def start_or_stop(self):
+        if self.process is not None or any(isinstance(w, Worker) and w.fn is download_model for w in self.workers):
+            self.stop()
+            return
+        self.start()
+
+    def start(self):
+        m = self.selected
+        if not m:
+            return
+        self.update_setup()
+        if self.setup_banner.isVisible():
+            QtWidgets.QMessageBox.warning(self, common.APP_NAME, 'First, see the yellow box: something is missing.')
+            return
+        if self.mode == 'direct':
+            code = common.normalize_code(self.code_edit.text())
+            if not common.valid_code(code):
+                QtWidgets.QMessageBox.warning(
+                    self, 'Your connect code',
+                    'Type the connect code you play with (the one on your Wii or your other PC), e.g. ABCD#123. '
+                    'The bot searches for it.')
+                self.code_edit.setFocus()
+                return
+            acct = common.bot_account()
+            if not acct:
+                self.edit_bot_account()
+                if not common.bot_account():
+                    return
+                acct = common.bot_account()
+            if common.normalize_code(acct[1]) == code:
+                QtWidgets.QMessageBox.warning(
+                    self, 'Same account',
+                    f"The bot's account is {acct[1]}, the code you play with. The bot needs its own account: "
+                    "click Change next to Bot's account.")
+                return
+        close_leftover_dolphins()
+        self.games = 0
+        self.banner.setVisible(False)
+        self.ready.setVisible(False)
+        self.now.setText('')
+        self.play_box.setVisible(True)
+        self.start_button.setText('Stop')
+        self.start_button.setObjectName('danger')
+        self.start_button.style().unpolish(self.start_button)
+        self.start_button.style().polish(self.start_button)
+        self.char_combo.setEnabled(False)
+        self.list.setEnabled(False)
+        self.set_running_controls(False)
+        self.details_box.setVisible(False)
+        self.d_desc.setVisible(False)
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        self.log_file = open(common.LOG_DIR / f'bot-{stamp}.log', 'w', encoding='utf-8')
+        self.log.clear()
+        self.set_step('model')
+        if m.downloaded:
+            self.launch(model_index.downloaded_path(m.info))
+            return
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        w = Worker(download_model, m.info)
+        w.progress.connect(lambda d, t: (self.progress.setMaximum(max(t, 1)), self.progress.setValue(d),
+                                         self.progress.setFormat(f'{d / 1e6:.0f} / {t / 1e6:.0f} MB')))
+        w.done.connect(lambda path: (self.progress.setVisible(False), self.launch(path)))
+        w.failed.connect(lambda e: self.failed(f'Could not download the model: {e}'))
+        self.download_worker = w
+        self._run(w)
+
+    def launch(self, model_path):
+        if self.start_button.text() != 'Stop':
+            return  # stopped while downloading
+        self.set_step('dolphin', done=('model',))
+        try:
+            self.stop_file.unlink()
+        except FileNotFoundError:
+            pass
+        s = self.settings
+        command = common.runner_command()
+        args = command[1:] + [
+            '--mode', self.mode,
+            '--model-path', model_path,
+            '--character', self.char_combo.currentData(),
+            '--iso', self.iso(),
+            '--dolphin', str(common.dolphin_folder()),
+            '--stage', s['stage'],
+            '--stop-file', str(self.stop_file)]
+        if self.mode == 'direct':
+            args += ['--connect-code', common.normalize_code(self.code_edit.text()),
+                     '--account', str(common.BOT_ACCOUNT),
+                     '--online-delay', str(s['online_delay']),
+                     '--save-replays', '1' if s['save_replays'] else '0',
+                     '--minimize', '1' if s['minimize_dolphin'] else '0']
+        else:
+            args += ['--human-port', str(self.port_combo.currentData())]
+        p = QtCore.QProcess(self)
+        p.setWorkingDirectory(str(common.DATA))
+        if hasattr(p, 'setCreateProcessArgumentsModifier'):  # no console window for the bot
+            def no_window(a):
+                a.flags |= 0x08000000  # CREATE_NO_WINDOW
+            p.setCreateProcessArgumentsModifier(no_window)
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        env.insert('PYTHONUNBUFFERED', '1')
+        env.insert('PYTHONIOENCODING', 'utf-8')
+        p.setProcessEnvironment(env)
+        p.readyReadStandardOutput.connect(self.read_stdout)
+        p.readyReadStandardError.connect(self.read_stderr)
+        p.finished.connect(self.process_finished)
+        self.process = p
+        self._out = b''
+        p.start(command[0], args)
+
+    def write_log(self, text):
+        self.log.appendPlainText(text.rstrip())
+        if self.log_file:
+            self.log_file.write(text if text.endswith('\n') else text + '\n')
+            self.log_file.flush()
+
+    def read_stderr(self):
+        self.write_log(bytes(self.process.readAllStandardError()).decode('utf-8', 'replace'))
+
+    def read_stdout(self):
+        self._out += bytes(self.process.readAllStandardOutput())
+        while b'\n' in self._out:
+            line, self._out = self._out.split(b'\n', 1)
+            text = line.decode('utf-8', 'replace').strip()
+            if not text:
+                continue
+            try:
+                event = json.loads(text)
+            except ValueError:
+                self.write_log(text)
+                continue
+            self.write_log('» ' + text)
+            self.on_event(event)
+
+    def on_event(self, e):
+        kind = e.get('event')
+        if kind == 'status':
+            self.set_step(e['step'], done=('model',))
+        elif kind == 'account':
+            self.bot_code = e['code']
+        elif kind == 'dolphin':
+            self.dolphin_pid = e['pid']
+            self.show_dolphin.setEnabled(True)
+        elif kind == 'menu':
+            state = e['state']
+            if state in ('searching', 'pick'):
+                self.set_step(None, done=[k for k, _ in STEPS[self.mode]])
+                if self.mode == 'direct':
+                    code = getattr(self, 'bot_code', '?')
+                    self.ready.setText(
+                        f'<div style="font-size:12pt;color:#8ff0b0"><b>Ready!</b></div>'
+                        f'<div style="color:#c9cfdb;margin-top:4px">On your Wii (SlippWii) or other PC: '
+                        f'<b>Online Play → Direct</b>, then enter</div>'
+                        f'<div style="font-family:Cascadia Mono,Consolas;font-size:26pt;font-weight:700;color:white;'
+                        f'margin:6px 0">{code}</div>'
+                        f'<div style="color:#9aa1b1">The bot is searching for {self.code_edit.text().strip().upper()}.</div>')
+                else:
+                    port = self.port_combo.currentData()
+                    self.ready.setText(
+                        f'<div style="font-size:12pt;color:#8ff0b0"><b>Ready!</b></div>'
+                        f'<div style="color:#c9cfdb;margin-top:4px">In Dolphin, pick your character with your '
+                        f'controller (port {port}). The bot picks its own and the stage; the game starts when you '
+                        f'press Start.</div>'
+                        f'<div style="color:#9aa1b1;margin-top:6px">Your controller works as in your own Slippi '
+                        f'Dolphin (its controller settings).</div>')
+                self.ready.setVisible(True)
+                QtCore.QTimer.singleShot(60, lambda: self.scroll.ensureWidgetVisible(self.ready))
+                self.now.setText(f'Games played: {self.games}' if self.games else '')
+            elif state == 'stage_select':
+                self.now.setText('Picking a stage…')
+            elif state == 'postgame':
+                self.now.setText(f'Game over. Games played: {self.games}.'
+                                 + (' The bot will search again.' if self.mode == 'direct' else ''))
+            else:
+                if not self.ready.isVisible():
+                    self.set_step('menus', done=('model', 'dolphin'))
+        elif kind == 'game_start':
+            self.ready.setVisible(False)
+            stage = e.get('stage', '').replace('_', ' ').title()
+            who = e.get('opponent') or 'you'
+            self.now.setText(f'<b>Playing</b> vs {who} '
+                             f'({common.character_name(e.get("opponent_character", ""))}) on {stage}')
+        elif kind == 'game_end':
+            self.games = e.get('games', self.games + 1)
+            self.now.setText(f'Game over. Games played: {self.games}.')
+        elif kind == 'stuck':
+            self.failed(e.get('message', 'Stuck in the menus.'))
+        elif kind == 'error':
+            self.failed(e.get('message', 'Something went wrong.'))
+            if e.get('trace'):
+                self.write_log(e['trace'])
+
+    def failed(self, message):
+        self.banner.setText(f'⚠ {message}')
+        self.banner.setVisible(True)
+        self.progress.setVisible(False)
+        if self.process is None:
+            self.reset_buttons()
+
+    def stop(self):
+        w = getattr(self, 'download_worker', None)
+        if w is not None and w.isRunning():
+            w.cancel.set()
+        if self.process is None:
+            self.reset_buttons()
+            return
+        self.now.setText('Stopping…')
+        self.start_button.setEnabled(False)
+        self.stop_file.touch()
+        QtCore.QTimer.singleShot(10000, self.kill)
+
+    def kill(self):
+        if self.process is not None:
+            self.process.kill()
+        if self.dolphin_pid:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.dolphin_pid)], capture_output=True,
+                           creationflags=0x08000000)
+
+    def process_finished(self, *_):
+        if self.process is not None and not self.banner.isVisible() and self.process.exitCode() not in (0,):
+            self.failed('The bot stopped unexpectedly (see the log).')
+        self.process = None
+        self.dolphin_pid = None
+        if self.log_file:
+            self.log_file.close()
+            self.log_file = None
+        self.reset_buttons()
+        self.ready.setVisible(False)
+        self.show_dolphin.setEnabled(False)
+        if not self.banner.isVisible():
+            self.now.setText(f'Stopped. Games played: {self.games}.' if self.games else 'Stopped.')
+        self.reset_steps()
+
+    def reset_buttons(self):
+        self.start_button.setText('Start')
+        self.start_button.setObjectName('primary')
+        self.start_button.style().unpolish(self.start_button)
+        self.start_button.style().polish(self.start_button)
+        self.start_button.setEnabled(self.selected is not None)
+        self.list.setEnabled(True)
+        self.set_running_controls(True)
+        self.details_box.setVisible(True)
+        self.d_desc.setVisible(True)
+        if self.selected:
+            self.char_combo.setEnabled(self.selected.multi)
+            self.model_chosen(self.list.currentRow())
+
+    def set_running_controls(self, enabled: bool):
+        for b in self.mode_buttons.values():
+            b.setEnabled(enabled)
+        for w in (self.port_combo, self.code_edit, self.bot_button):
+            w.setEnabled(enabled)
+
+    def restore_dolphin(self):
+        if not self.dolphin_pid:
+            return
+        user32 = ctypes.WinDLL('user32')
+        pid = self.dolphin_pid
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def cb(hwnd, _):
+            owner = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+            return True
+
+        user32.EnumWindows(cb, 0)
+
+    def closeEvent(self, event):
+        common.save_settings(self.settings)
+        if self.process is not None:
+            self.stop_file.touch()
+            self.process.waitForFinished(8000)
+            self.kill()
+        event.accept()
+
+
+def main():
+    try:  # its own taskbar icon; the mutex tells the installer the app is open
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('SSBMPhillipLauncher')
+        main.mutex = ctypes.windll.kernel32.CreateMutexW(None, False, 'SSBMPhillipLauncher')
+    except Exception:
+        pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setStyle('Fusion')
+    app.setStyleSheet(STYLE)
+    window = Main()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    import multiprocessing
+    multiprocessing.freeze_support()
+    main()

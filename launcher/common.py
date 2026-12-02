@@ -1,0 +1,153 @@
+"""Shared pieces of SSBM Phillip Launcher: where things live, settings, the
+bot's Slippi account, and Slippi Launcher's Dolphin and ISO.
+
+Everything the launcher keeps is in %LOCALAPPDATA%\\SSBMPhillipLauncher:
+settings.json, the bot's account (bot-account.json, a copy of a Slippi
+user.json), and logs. Models are slippi-ai's own download cache
+(%LOCALAPPDATA%\\phillip\\models), shared with vladfi1's app.
+"""
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+APP_NAME = 'SSBM Phillip Launcher'
+VERSION = '1.0.0'
+REPO = 'https://github.com/2gifts/SSBMPhillipLauncher'
+FROZEN = getattr(sys, 'frozen', False)
+
+HERE = Path(__file__).resolve().parent
+ASSETS = (Path(sys._MEIPASS) / 'assets') if FROZEN else HERE / 'assets'  # noqa: SLF001
+DATA = Path(os.environ.get('SSBM_PHILLIP_DATA')  # (tests: a scratch folder)
+            or Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData' / 'Local') / 'SSBMPhillipLauncher')
+SETTINGS_FILE = DATA / 'settings.json'
+BOT_ACCOUNT = DATA / 'bot-account.json'
+LOG_DIR = DATA / 'logs'
+
+SLIPPI_LAUNCHER = Path(os.environ.get('APPDATA', '')) / 'Slippi Launcher'
+NETPLAY_DOLPHIN = SLIPPI_LAUNCHER / 'netplay'
+DOLPHIN_EXE = 'Slippi Dolphin.exe'
+LAUNCHER_ACCOUNT = NETPLAY_DOLPHIN / 'User' / 'Slippi' / 'user.json'
+
+DEFAULTS = {
+    'mode': 'pc',               # 'pc': play the bot on this PC; 'direct': over Slippi Direct
+    'opponent_code': '',        # Direct: the connect code the bot searches for (yours)
+    'human_port': 1,            # This PC: your controller's port
+    'iso': '',                  # empty: Slippi Launcher's Melee ISO
+    'stage': 'BATTLEFIELD',     # the bot's stage pick when it gets to pick
+    'save_replays': True,       # Direct: keep .slp replays of the games (Slippi's replay folder)
+    'online_delay': 15,         # Direct: the bot's own input delay (frames)
+    'minimize_dolphin': True,   # Direct: minimize the bot's Dolphin window once it's running
+    'model': '',
+    'character': '',
+    'you_play': '',
+}
+
+STAGES = {
+    'BATTLEFIELD': 'Battlefield',
+    'FINAL_DESTINATION': 'Final Destination',
+    'DREAMLAND': 'Dream Land',
+    'YOSHIS_STORY': "Yoshi's Story",
+    'FOUNTAIN_OF_DREAMS': 'Fountain of Dreams',
+    'POKEMON_STADIUM': 'Pokémon Stadium (the bot plays it poorly)',
+}
+
+CHARACTER_NAMES = {
+    'FOX': 'Fox', 'FALCO': 'Falco', 'MARTH': 'Marth', 'SHEIK': 'Sheik', 'JIGGLYPUFF': 'Jigglypuff',
+    'CPTFALCON': 'Captain Falcon', 'PEACH': 'Peach', 'DOC': 'Dr. Mario', 'POPO': 'Ice Climbers',
+    'YOSHI': 'Yoshi', 'SAMUS': 'Samus', 'DK': 'Donkey Kong', 'LUIGI': 'Luigi', 'GANONDORF': 'Ganondorf',
+    'MARIO': 'Mario', 'LINK': 'Link', 'YLINK': 'Young Link', 'NESS': 'Ness', 'PIKACHU': 'Pikachu',
+    'ZELDA': 'Zelda', 'MEWTWO': 'Mewtwo', 'GAMEANDWATCH': 'Mr. Game & Watch', 'ROY': 'Roy',
+    'KIRBY': 'Kirby', 'PICHU': 'Pichu', 'BOWSER': 'Bowser', 'NANA': 'Nana',
+}
+
+
+def character_name(code: str) -> str:
+    return CHARACTER_NAMES.get(code, code.title())
+
+
+def load_settings() -> dict:
+    settings = dict(DEFAULTS)
+    try:
+        settings.update(json.loads(SETTINGS_FILE.read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def save_settings(settings: dict):
+    DATA.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding='utf-8')
+
+
+def runner_command() -> list:
+    """The bot's process: phillip-bot.exe next to the app, or bot_runner.py."""
+    if FROZEN:
+        return [str(Path(sys.executable).with_name('phillip-bot.exe'))]
+    python = Path(sys.executable)
+    if python.name.lower() == 'pythonw.exe':  # the window has no console; the runner needs stdout
+        python = python.with_name('python.exe')
+    return [str(python), '-u', str(HERE / 'bot_runner.py')]
+
+
+# ---- Melee and Dolphin ---------------------------------------------------------
+
+def launcher_iso() -> str:
+    """The Melee ISO Slippi Launcher is set up with, or ''."""
+    try:
+        data = json.loads((SLIPPI_LAUNCHER / 'Settings').read_text(encoding='utf-8'))
+        path = data['settings']['isoPath']
+        return path if path and Path(path).is_file() else ''
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+
+
+def dolphin_folder():
+    """Slippi Launcher's netplay Dolphin folder, or None if it isn't installed.
+
+    The bot runs this Dolphin, but always with a temporary profile, so the
+    player's own Dolphin settings are never changed."""
+    return NETPLAY_DOLPHIN if (NETPLAY_DOLPHIN / DOLPHIN_EXE).is_file() else None
+
+
+# ---- Slippi accounts -------------------------------------------------------------
+
+def read_account(path):
+    """(display name, connect code) of a Slippi user.json, or None."""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get('playKey') or not data.get('connectCode'):
+        return None
+    return data.get('displayName') or '', data['connectCode']
+
+
+def launcher_account():
+    """The account Slippi Launcher on this PC is logged in to, or None."""
+    return read_account(LAUNCHER_ACCOUNT)
+
+
+def bot_account():
+    """The bot's own saved account, or None."""
+    return read_account(BOT_ACCOUNT)
+
+
+def set_bot_account(source) -> tuple:
+    """Saves a copy of a Slippi user.json as the bot's account."""
+    account = read_account(source)
+    if not account:
+        raise ValueError('That file is not a Slippi account (user.json).')
+    DATA.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, BOT_ACCOUNT)
+    return account
+
+
+def normalize_code(code: str) -> str:
+    return code.strip().upper().replace('＃', '#')
+
+
+def valid_code(code: str) -> bool:
+    import re
+    return bool(re.fullmatch(r'[A-Z0-9]{1,7}#\d{1,4}', normalize_code(code)))

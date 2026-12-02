@@ -1,0 +1,2 @@
+# slippi-ai (vladfi1, MIT), pinned: the bots, model downloads and libmelee.
+slippi-ai[onnx,gui] @ git+https://github.com/vladfi1/slippi-ai@5ada33e90c6c87fe83a1fb2d1a8105a96fd7b05b
