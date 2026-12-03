@@ -83,6 +83,12 @@ def main():
     import common
     import unthrottle
 
+    # libmelee tells Mainline (Beta) Slippi Dolphin from Ishiiruka by the
+    # folder's name ('netplay-beta'); Mainline promoted to Stable lives in
+    # 'netplay'. Tell them apart by the program in the folder instead.
+    melee.console._is_mainline = lambda path: common.is_mainline(  # noqa: SLF001
+        path if os.path.isdir(path) else os.path.dirname(path))
+
     eval_lib.disable_gpus()
     state = saving.load_state_from_disk(args.model_path)
     bot = dolphin_lib.AI(character=melee.Character[args.character])
@@ -193,9 +199,11 @@ def main():
                         menu = 'menus'
                     if menu == 'menus' and not warned and time.monotonic() - menus_since > 45:
                         warned = True
-                        emit('stuck', message="The bot can't get Dolphin to its character screen. Close any other "
-                                              "Dolphin windows (and other bots or tools that control Dolphin), "
-                                              "then press Stop and Start again.")
+                        emit('stuck', message="The bot can't get Dolphin to its character screen. If Dolphin "
+                                              "says \"Required update available\", open Slippi Launcher so it "
+                                              "updates Dolphin. Otherwise close any other Dolphin windows (and "
+                                              "other bots or tools that control Dolphin). Then press Stop and "
+                                              "Start again.")
                     if menu != 'menus':
                         menus_since = time.monotonic()
                     if (menu, m) != last_menu:

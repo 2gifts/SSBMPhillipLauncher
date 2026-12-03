@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = 'SSBM Phillip Launcher'
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 REPO = 'https://github.com/2gifts/SSBMPhillipLauncher'
 FROZEN = getattr(sys, 'frozen', False)
 
@@ -26,9 +26,14 @@ BOT_ACCOUNT = DATA / 'bot-account.json'
 LOG_DIR = DATA / 'logs'
 
 SLIPPI_LAUNCHER = Path(os.environ.get('APPDATA', '')) / 'Slippi Launcher'
-NETPLAY_DOLPHIN = SLIPPI_LAUNCHER / 'netplay'
-DOLPHIN_EXE = 'Slippi Dolphin.exe'
-LAUNCHER_ACCOUNT = NETPLAY_DOLPHIN / 'User' / 'Slippi' / 'user.json'
+# Slippi Launcher keeps its netplay Dolphin in 'netplay' (Stable, Ishiiruka:
+# "Slippi Dolphin.exe"), or 'netplay-beta' when its release channel is Beta
+# (Mainline: "Slippi_Dolphin.exe"). Once Mainline becomes Stable it moves to
+# 'netplay'. Only the channel's own Dolphin is kept up to date: the other one
+# is out of date and Slippi Online refuses it ("Required update available").
+ISHIIRUKA_EXE = 'Slippi Dolphin.exe'
+MAINLINE_EXE = 'Slippi_Dolphin.exe'
+DOLPHIN_EXES = (ISHIIRUKA_EXE, MAINLINE_EXE)
 
 DEFAULTS = {
     'mode': 'pc',               # 'pc': play the bot on this PC; 'direct': over Slippi Direct
@@ -103,12 +108,44 @@ def launcher_iso() -> str:
         return ''
 
 
+def launcher_settings() -> dict:
+    """Slippi Launcher's Settings file (empty if it can't be read)."""
+    try:
+        data = json.loads((SLIPPI_LAUNCHER / 'Settings').read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def dolphin_exe(folder):
+    """The Slippi Dolphin program in a folder, or None."""
+    for name in DOLPHIN_EXES:
+        if folder and (Path(folder) / name).is_file():
+            return Path(folder) / name
+    return None
+
+
+def is_mainline(folder) -> bool:
+    """Whether a Dolphin folder holds Mainline (Beta) Slippi Dolphin."""
+    exe = dolphin_exe(folder)
+    return exe is not None and exe.name == MAINLINE_EXE
+
+
 def dolphin_folder():
-    """Slippi Launcher's netplay Dolphin folder, or None if it isn't installed.
+    """The netplay Dolphin Slippi Launcher plays with (its release channel's,
+    so it's up to date), or None if it isn't installed.
 
     The bot runs this Dolphin, but always with a temporary profile, so the
     player's own Dolphin settings are never changed."""
-    return NETPLAY_DOLPHIN if (NETPLAY_DOLPHIN / DOLPHIN_EXE).is_file() else None
+    data = launcher_settings()
+    settings = data.get('settings') if isinstance(data.get('settings'), dict) else {}
+    beta = bool(settings.get('useNetplayBeta'))
+    promoted = bool(data.get('netplayPromotedToStable') or settings.get('netplayPromotedToStable'))
+    order = ['netplay-beta', 'netplay'] if beta and not promoted else ['netplay', 'netplay-beta']
+    for name in order:
+        if dolphin_exe(SLIPPI_LAUNCHER / name):
+            return SLIPPI_LAUNCHER / name
+    return None
 
 
 # ---- Slippi accounts -------------------------------------------------------------
@@ -124,9 +161,20 @@ def read_account(path):
     return data.get('displayName') or '', data['connectCode']
 
 
+def launcher_account_file():
+    """The user.json of the account Slippi Launcher on this PC is logged in
+    to (in its current Dolphin's folder first), or None."""
+    for folder in (dolphin_folder(), SLIPPI_LAUNCHER / 'netplay', SLIPPI_LAUNCHER / 'netplay-beta'):
+        path = folder and Path(folder) / 'User' / 'Slippi' / 'user.json'
+        if path and read_account(path):
+            return path
+    return None
+
+
 def launcher_account():
     """The account Slippi Launcher on this PC is logged in to, or None."""
-    return read_account(LAUNCHER_ACCOUNT)
+    path = launcher_account_file()
+    return read_account(path) if path else None
 
 
 def bot_account():

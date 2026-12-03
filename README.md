@@ -14,7 +14,8 @@ with [SlippWii](https://github.com/2gifts/SlippWii). Pick a bot, press Start, pl
 
 - A Windows 10 or 11 PC.
 - [Slippi Launcher](https://slippi.gg), set up with your Melee NTSC 1.02 ISO. (Open it and click
-  **Play** once.) The bot plays in Slippi's Dolphin.
+  **Play** once.) The bot plays in Slippi's Dolphin, Stable or Beta: whichever Slippi Launcher is
+  set to.
 - To play from a Wii: [SlippWii](https://github.com/2gifts/SlippWii) on the Wii, and a second, free
   Slippi account for the bot (see below).
 
@@ -38,7 +39,8 @@ The list on the left has every published bot:
 - **Character specialists**, such as *Fox vs Marth* or *Falco ditto*: trained for one matchup. Use
   *You play* to find the ones trained against your character.
 
-A bot downloads the first time you start it (20 to 200 MB). Every bot has a human-like reaction
+A bot downloads the first time you start it (20 to 200 MB). To get them all at once, click
+**Download all** under the list: you can keep playing while they download. Every bot has a human-like reaction
 time of 18 to 24 frames, so it won't react inhumanly fast.
 
 ## Play on this PC
@@ -91,6 +93,9 @@ the Slippi community's rule.
   your ISO), then come back.
 - **"Slippi Dolphin is open" / the bot is stuck before the character screen:** close every other
   Slippi Dolphin window (yours, or one a bot or tool opened), then press Stop and Start again.
+- **Dolphin says "Required update available":** open Slippi Launcher and let it update Dolphin,
+  then press Stop and Start again. The launcher uses the Dolphin of the release channel Slippi
+  Launcher is set to (*Settings → Netplay Dolphin Release Channel*).
 - **"That is your account":** the bot needs a second Slippi account (see above).
 - Anything else: [open an issue](https://github.com/2gifts/SSBMPhillipLauncher/issues) with the log
   (**Show log** in the app, or the newest file in `%LOCALAPPDATA%\SSBMPhillipLauncher\logs`).

@@ -161,6 +161,7 @@ class Worker(QtCore.QThread):
     done = QtCore.Signal(object)
     failed = QtCore.Signal(str)
     progress = QtCore.Signal(int, int)
+    status = QtCore.Signal(int, int, str)
 
     def __init__(self, fn, *args):
         super().__init__()
@@ -185,8 +186,31 @@ def load_index(worker):
     return infos
 
 
+# One download at a time: Start and "Download all" may want the same model.
+DOWNLOAD_LOCK = threading.Lock()
+
+
 def download_model(worker, info):
-    return model_index.download(info, progress=lambda d, t: worker.progress.emit(d, t), cancel=worker.cancel)
+    with DOWNLOAD_LOCK:
+        return model_index.download(info, progress=lambda d, t: worker.progress.emit(d, t), cancel=worker.cancel)
+
+
+def download_all(worker, infos):
+    """Downloads every model in infos, one after another: (downloaded, failed names)."""
+    done, failed = 0, []
+    for n, info in enumerate(infos, 1):
+        if worker.cancel.is_set():
+            break
+        worker.status.emit(n, len(infos), info.name)
+        try:
+            with DOWNLOAD_LOCK:
+                model_index.download(info, progress=lambda d, t: worker.progress.emit(d, t), cancel=worker.cancel)
+            done += 1
+        except Exception:
+            if worker.cancel.is_set():
+                break
+            failed.append(info.name)
+    return done, failed
 
 
 def close_leftover_dolphins():
@@ -194,7 +218,7 @@ def close_leftover_dolphins():
     the bot's controller pipe names are shared, so a leftover one would take
     the new bot's inputs. Only Dolphins libmelee started (with a temporary
     libmelee_ profile) are touched, never the player's own."""
-    ps = ("Get-CimInstance Win32_Process -Filter \"name='Slippi Dolphin.exe'\" | "
+    ps = ("Get-CimInstance Win32_Process -Filter \"name='Slippi Dolphin.exe' or name='Slippi_Dolphin.exe'\" | "
           "Where-Object { $_.CommandLine -match 'libmelee_' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
     try:
         subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, timeout=20,
@@ -206,8 +230,8 @@ def close_leftover_dolphins():
 def close_slippi_dolphins():
     """Closes every Slippi Dolphin (the player said yes)."""
     try:
-        subprocess.run(['taskkill', '/IM', 'Slippi Dolphin.exe', '/F'], capture_output=True, timeout=20,
-                       creationflags=0x08000000)
+        subprocess.run(['taskkill', '/F', '/IM', 'Slippi Dolphin.exe', '/IM', 'Slippi_Dolphin.exe'],
+                       capture_output=True, timeout=20, creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -360,7 +384,7 @@ class BotAccountDialog(QtWidgets.QDialog):
         use = QtWidgets.QPushButton("Use Slippi Launcher's account")
         use.setObjectName('primary')
         use.setEnabled(acct is not None)
-        use.clicked.connect(lambda: self._take(common.LAUNCHER_ACCOUNT))
+        use.clicked.connect(lambda: self._take(common.launcher_account_file()))
         pick = QtWidgets.QPushButton('Choose a user.json file…')
         pick.clicked.connect(self._choose)
         row.addWidget(use, 2)
@@ -478,7 +502,18 @@ class Main(QtWidgets.QMainWindow):
         lv.addWidget(self.list, 1)
         self.list_status = QtWidgets.QLabel('Loading models…')
         self.list_status.setObjectName('muted')
-        lv.addWidget(self.list_status)
+        status_row = QtWidgets.QHBoxLayout()
+        status_row.addWidget(self.list_status, 1)
+        self.all_button = QtWidgets.QPushButton('Download all bots')
+        self.all_button.setObjectName('link')
+        self.all_button.setToolTip('Download every bot now, so none has to download when you pick it')
+        self.all_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.all_button.clicked.connect(self.download_all_or_cancel)
+        self.all_button.setVisible(False)
+        status_row.addWidget(self.all_button)
+        lv.addLayout(status_row)
+        self.all_worker = None
+        self.list_stale = False
         body.addWidget(left, 11)
 
         # right: the chosen model, and playing
@@ -677,7 +712,11 @@ class Main(QtWidgets.QMainWindow):
 
     def update_footer(self):
         parts = []
-        parts.append("Slippi Dolphin ✓" if common.dolphin_folder() else "⚠ Slippi Launcher not found")
+        folder = common.dolphin_folder()
+        if folder:
+            parts.append('Slippi Dolphin (Beta) ✓' if common.is_mainline(folder) else 'Slippi Dolphin ✓')
+        else:
+            parts.append('⚠ Slippi Launcher not found')
         iso = self.iso()
         parts.append(f'Melee: {Path(iso).name}' if iso and Path(iso).is_file() else '⚠ No Melee ISO')
         parts.append(f'v{common.VERSION}')
@@ -796,12 +835,78 @@ class Main(QtWidgets.QMainWindow):
             if m.name == (self.selected.name if self.selected else self.settings.get('model')):
                 keep = self.list.count() - 1
         self.list.blockSignals(False)
-        self.list_status.setText(f'{len(shown)} models' if shown else 'No models match.')
+        if self.all_worker is None:
+            self.list_status.setText(f'{len(shown)} models' if shown else 'No models match.')
+        self.update_all_button()
         if keep < 0 and shown:
             keep = rows.get(self.star, rows[shown[0].name])
         if keep >= 0:
             self.list.setCurrentRow(keep)
             self.model_chosen(keep)
+
+    # ---- download all
+    def missing_models(self) -> list:
+        return [m for m in self.models if not m.downloaded]
+
+    def update_all_button(self):
+        if self.all_worker is not None:
+            return
+        missing = self.missing_models()
+        self.all_button.setVisible(bool(missing))
+        if missing:
+            size = sum(m.info.size for m in missing) / 1e9
+            self.all_button.setText(f'Download all ({len(missing)}, {size:.1f} GB)')
+
+    def download_all_or_cancel(self):
+        if self.all_worker is not None:
+            self.all_worker.cancel.set()
+            self.all_button.setEnabled(False)
+            self.all_button.setText('Stopping…')
+            return
+        missing = self.missing_models()
+        if not missing:
+            return
+        size = sum(m.info.size for m in missing) / 1e9
+        answer = QtWidgets.QMessageBox.question(
+            self, 'Download all bots',
+            f"Download the {len(missing)} bots you don't have yet ({size:.1f} GB)?\n\n"
+            'They download one after another, and you can keep playing meanwhile. You can stop at any time; '
+            'the ones already downloaded stay.',
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Yes)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        w = Worker(download_all, [m.info for m in missing])
+        w.status.connect(self._all_status)
+        w.progress.connect(self._all_progress)
+        w.done.connect(self._all_done)
+        w.failed.connect(lambda e: self._all_done((0, [e])))
+        self.all_worker = w
+        self.all_state = (0, len(missing), '')
+        self.all_button.setText('Stop downloading')
+        self._run(w)
+
+    def _all_status(self, n, total, name):
+        self.all_state = (n, total, name)
+        self.list_status.setText(f'Downloading bot {n} of {total}…')
+
+    def _all_progress(self, done, total):
+        n, count, _ = self.all_state
+        pct = f' {100 * done // total}%' if total else ''
+        self.list_status.setText(f'Downloading bot {n} of {count}…{pct}')
+
+    def _all_done(self, result):
+        done, failed = result
+        self.all_worker = None
+        self.all_button.setEnabled(True)
+        text = f'Downloaded {done} bot{"s" if done != 1 else ""}.'
+        if failed:
+            text += f' {len(failed)} could not download: try again later.'
+        if self.start_button.text() == 'Start':  # no bot running or starting
+            self.refresh_list()
+        else:
+            self.list_stale = True  # the list refreshes once the bot stops
+        self.list_status.setText(text)
+        self.update_all_button()
 
     def model_chosen(self, row):
         for i, card in enumerate(getattr(self, 'cards', [])):
@@ -1115,6 +1220,9 @@ class Main(QtWidgets.QMainWindow):
         if self.selected:
             self.char_combo.setEnabled(self.selected.multi)
             self.model_chosen(self.list.currentRow())
+        if self.list_stale:
+            self.list_stale = False
+            self.refresh_list()
 
     def free_dolphin(self) -> bool:
         """Another Slippi Dolphin holds the bot's controller pipes: offer to close it."""
@@ -1163,6 +1271,9 @@ class Main(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         common.save_settings(self.settings)
+        if self.all_worker is not None:
+            self.all_worker.cancel.set()
+            self.all_worker.wait(5000)
         if self.process is not None:
             self.stop_file.touch()
             self.process.waitForFinished(8000)
